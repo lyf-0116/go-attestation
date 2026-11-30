@@ -121,6 +121,14 @@ type Event struct {
 	// and unrecognized event types should result in errors.
 	Type EventType
 
+	// Synthetic reports that the event was not present in the measured log but
+	// was appended by a workaround while replaying it. Synthetic events are
+	// guesses used to model known firmware bugs, not authenticated
+	// measurements. VerifyAll does not count a PCR that only synthetic events
+	// replay as explained, and callers can use this flag to tell workaround
+	// events apart from events actually present in the log.
+	Synthetic bool
+
 	// Data of the event. For certain kinds of events, this must match the event
 	// digest to be valid.
 	Data []byte
@@ -166,6 +174,16 @@ type EventLog struct {
 	specIDEvent *specIDEvent
 }
 
+// vendorInfo returns the free-form vendor info carried by the log's Spec ID
+// event. It returns the empty string for logs without a Spec ID event (such as
+// TPM 1.2 SHA1 logs) or when the event carries no vendor info.
+func (e *EventLog) vendorInfo() string {
+	if e.specIDEvent == nil {
+		return ""
+	}
+	return e.specIDEvent.vendorInfo
+}
+
 func (e *EventLog) clone() *EventLog {
 	out := EventLog{
 		Algs:      make([]HashAlg, len(e.Algs)),
@@ -191,9 +209,10 @@ func (e *EventLog) Events(hash HashAlg) []Event {
 	var events []Event
 	for _, re := range e.rawEvents {
 		ev := Event{
-			Index: re.index,
-			Type:  re.typ,
-			Data:  re.data,
+			Index:     re.index,
+			Type:      re.typ,
+			Data:      re.data,
+			Synthetic: re.synthetic,
 		}
 
 		for _, digest := range re.digests {
@@ -226,7 +245,10 @@ func (e *EventLog) Verify(pcrs []PCR) ([]Event, error) {
 	// TODO(jsonp): Allow workarounds to be combined.
 	if rErr, isReplayErr := err.(ReplayError); isReplayErr {
 		for _, wkrd := range eventlogWorkarounds {
-			if !rErr.affected(wkrd.affectedPCR) {
+			// Only apply a workaround when the replay failure is on the exact
+			// PCR the firmware bug touches and the log identifies a known
+			// affected firmware vendor.
+			if !rErr.affected(wkrd.affectedPCR) || (wkrd.eligible != nil && !wkrd.eligible(e)) {
 				continue
 			}
 			el := e.clone()
@@ -253,6 +275,11 @@ func (e *EventLog) VerifyAll(pcrs []PCR) ([]Event, error) {
 	}
 	replayed := map[int]bool{}
 	for _, ev := range events {
+		// A PCR only "explained" by workaround-injected synthetic events is
+		// not actually explained by the measured log, so don't count it.
+		if ev.Synthetic {
+			continue
+		}
 		replayed[ev.Index] = true
 	}
 	locality := startupLocality(e.rawEvents)
@@ -476,7 +503,7 @@ func replayPCR(rawEvents []rawEvent, pcr PCR) ([]Event, bool) {
 			return nil, false
 		}
 		replay = replayValue
-		outEvents = append(outEvents, Event{sequence: e.sequence, Data: e.data, Digest: digest, Index: pcr.Index, Type: e.typ})
+		outEvents = append(outEvents, Event{sequence: e.sequence, Data: e.data, Digest: digest, Index: pcr.Index, Type: e.typ, Synthetic: e.synthetic})
 	}
 
 	if len(outEvents) > 0 && !bytes.Equal(replay, pcr.Digest) {
@@ -526,7 +553,13 @@ pcrLoop:
 	if len(invalidReplays) > 0 {
 		events := make([]Event, 0, len(rawEvents))
 		for _, e := range rawEvents {
-			events = append(events, Event{e.sequence, e.index, e.typ, e.data, nil})
+			events = append(events, Event{
+				sequence:  e.sequence,
+				Index:     e.index,
+				Type:      e.typ,
+				Data:      e.data,
+				Synthetic: e.synthetic,
+			})
 		}
 		sort.Ints(invalidReplays)
 		return nil, ReplayError{
@@ -592,6 +625,9 @@ func ParseEventLog(measurementLog []byte) (*EventLog, error) {
 
 type specIDEvent struct {
 	algs []specAlgSize
+	// vendorInfo is the raw, untrusted vendor info the firmware placed in the
+	// Spec ID event. It is only used to match documented firmware bugs.
+	vendorInfo string
 }
 
 type specAlgSize struct {
@@ -678,6 +714,11 @@ func parseSpecIDEvent(b []byte) (*specIDEvent, error) {
 	if r.Len() != int(vendorInfoSize) {
 		return nil, fmt.Errorf("reading vendor info, expected %d remaining bytes, got %d", vendorInfoSize, r.Len())
 	}
+	vendorInfo := make([]byte, vendorInfoSize)
+	if _, err := io.ReadFull(r, vendorInfo); err != nil {
+		return nil, fmt.Errorf("reading vendor info: %v", err)
+	}
+	e.vendorInfo = string(vendorInfo)
 	return &e, nil
 }
 
@@ -692,6 +733,9 @@ type rawEvent struct {
 	typ      EventType
 	data     []byte
 	digests  []digest
+	// synthetic marks events appended by a workaround rather than parsed from
+	// the measured log.
+	synthetic bool
 }
 
 // TPM 1.2 event log format. See "5.1 SHA1 Event Log Entry Format"

@@ -391,38 +391,222 @@ func TestParseSpecIDEvent(t *testing.T) {
 	}
 }
 
-func TestEBSVerifyWorkaround(t *testing.T) {
-	pcr5 := []PCR{
-		{
-			Index: 5,
-			Digest: []byte{
-				0x31, 0x24, 0x58, 0x08, 0xd6, 0xd3, 0x58, 0x49, 0xbc, 0x39,
-				0x4f, 0x63, 0x43, 0xf2, 0xb3, 0xff, 0x90, 0x8e, 0xd5, 0xe3,
+// ebsTestLog builds a TPM 2.0 (crypto agile) event log whose PCR 5 holds a
+// single measured event, optionally tagged with the vendor info a firmware
+// places in its Spec ID event. It returns the log, the PCR 5 digest produced by
+// the measured events alone, and the digest each documented Exit Boot Services
+// workaround produces once its synthetic events are replayed.
+func ebsTestLog(t *testing.T, vendorInfo string) (el *EventLog, measuredOnly PCR, rescued []PCR) {
+	t.Helper()
+	alg := crypto.SHA256
+	realDigest := sha256.Sum256([]byte("measured boot event"))
+
+	extend := func(prev, d []byte) []byte {
+		h := alg.New()
+		h.Write(prev)
+		h.Write(d)
+		return h.Sum(nil)
+	}
+	zero := make([]byte, alg.Size())
+
+	el = &EventLog{
+		Algs: []HashAlg{HashSHA256},
+		rawEvents: []rawEvent{
+			{
+				sequence: 0,
+				index:    5,
+				typ:      EventType(1),
+				data:     []byte("measured boot event"),
+				digests:  []digest{{hash: alg, data: realDigest[:]}},
 			},
-			DigestAlg: crypto.SHA1,
 		},
-		{
-			Index: 5,
-			Digest: []byte{
-				0x6c, 0xae, 0xa1, 0x23, 0xfa, 0x61, 0x11, 0x30, 0x5e, 0xe6, 0x24,
-				0xe4, 0x52, 0xe2, 0x69, 0xad, 0x14, 0xac, 0x52, 0x2a, 0xb8, 0xbf,
-				0x0c, 0x88, 0xe1, 0x16, 0x16, 0xde, 0x4c, 0x22, 0x2f, 0x7d,
-			},
-			DigestAlg: crypto.SHA256,
+		specIDEvent: &specIDEvent{
+			algs:       []specAlgSize{{ID: uint16(tpm2.AlgSHA256), Size: uint16(alg.Size())}},
+			vendorInfo: vendorInfo,
 		},
 	}
 
-	elr, err := os.ReadFile("testdata/ebs_event_missing_eventlog")
-	if err != nil {
-		t.Fatal(err)
+	measured := extend(zero, realDigest[:])
+	measuredOnly = PCR{Index: 5, Digest: measured, DigestAlg: alg}
+	for _, wkrd := range eventlogWorkarounds {
+		candidate := el.clone()
+		if err := wkrd.apply(candidate); err != nil {
+			t.Fatalf("applying workaround %q: %v", wkrd.id, err)
+		}
+		replay := measured
+		for _, re := range candidate.rawEvents {
+			if re.index != 5 || !re.synthetic {
+				continue
+			}
+			for _, d := range re.digests {
+				if d.hash == alg {
+					replay = extend(replay, d.data)
+				}
+			}
+		}
+		rescued = append(rescued, PCR{Index: 5, Digest: replay, DigestAlg: alg})
 	}
-	el, err := ParseEventLog(elr)
-	if err != nil {
-		t.Fatalf("ParseEventLog() failed: %v", err)
-	}
-	if _, err := el.VerifyAll(pcr5); err != nil {
-		t.Errorf("VerifyAll() failed: %v", err)
-	}
+	return el, measuredOnly, rescued
+}
+
+func TestEBSVerifyWorkaround(t *testing.T) {
+	const knownVendor = "go-attestation-test-ebs"
+
+	t.Run("known vendor rescued by Verify", func(t *testing.T) {
+		el, _, rescued := ebsTestLog(t, knownVendor)
+
+		var events []Event
+		var matched bool
+		for _, pcr := range rescued {
+			got, err := el.Verify([]PCR{pcr})
+			if err == nil {
+				events, matched = got, true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("Verify() did not rescue the known-affected vendor for any workaround")
+		}
+
+		// The rescue must append an explicitly typed, flagged EFI action event.
+		var synthetic []Event
+		for _, ev := range events {
+			if ev.Synthetic {
+				synthetic = append(synthetic, ev)
+			}
+		}
+		if len(synthetic) == 0 {
+			t.Fatalf("Verify() returned no synthetic workaround events")
+		}
+		for _, ev := range synthetic {
+			if ev.Type != eventTypeEFIAction {
+				t.Errorf("synthetic event type = %v, want %v", ev.Type, eventTypeEFIAction)
+			}
+			if ev.Index != 5 {
+				t.Errorf("synthetic event index = %d, want 5", ev.Index)
+			}
+		}
+
+		// PCR 5 also carries a real measured event, so VerifyAll still explains
+		// it; the synthetic events must merely be surfaced as such, never
+		// mistaken for genuine measurements. A PCR explained only by synthetic
+		// events is rejected in TestVerifyAllIgnoresSyntheticEvents.
+		for _, pcr := range rescued {
+			got, err := el.VerifyAll([]PCR{pcr})
+			if err != nil {
+				t.Fatalf("VerifyAll() failed for a PCR with a real measured event: %v", err)
+			}
+			var hasReal, hasSynthetic bool
+			for _, ev := range got {
+				hasReal = hasReal || !ev.Synthetic
+				hasSynthetic = hasSynthetic || ev.Synthetic
+			}
+			if !hasReal || !hasSynthetic {
+				t.Fatalf("VerifyAll() events real=%v synthetic=%v, want both present", hasReal, hasSynthetic)
+			}
+		}
+
+		// Without the missing EBS event the measured log still replays cleanly.
+		el2, measuredOnly, _ := ebsTestLog(t, knownVendor)
+		if _, err := el2.VerifyAll([]PCR{measuredOnly}); err != nil {
+			t.Fatalf("VerifyAll() on the unmodified log failed: %v", err)
+		}
+	})
+
+	t.Run("unknown vendor not rescued", func(t *testing.T) {
+		el, _, rescued := ebsTestLog(t, "some-other-vendor")
+		for _, pcr := range rescued {
+			if _, err := el.Verify([]PCR{pcr}); err == nil {
+				t.Fatalf("Verify() applied the workaround for an unknown vendor")
+			}
+			if _, err := el.VerifyAll([]PCR{pcr}); err == nil {
+				t.Fatalf("VerifyAll() applied the workaround for an unknown vendor")
+			}
+		}
+	})
+
+	t.Run("failure on another PCR not rescued", func(t *testing.T) {
+		// A known-affected vendor, but the replay failure is on PCR 7 rather
+		// than the PCR the EBS bug touches (PCR 5). The workaround must stay
+		// inert even though the vendor matches.
+		alg := crypto.SHA256
+		pcr5Digest := sha256.Sum256([]byte("pcr 5 event"))
+		pcr7Digest := sha256.Sum256([]byte("pcr 7 event"))
+		el := &EventLog{
+			Algs: []HashAlg{HashSHA256},
+			rawEvents: []rawEvent{
+				{sequence: 0, index: 5, typ: EventType(1), digests: []digest{{hash: alg, data: pcr5Digest[:]}}},
+				{sequence: 1, index: 7, typ: EventType(1), digests: []digest{{hash: alg, data: pcr7Digest[:]}}},
+			},
+			specIDEvent: &specIDEvent{
+				algs:       []specAlgSize{{ID: uint16(tpm2.AlgSHA256), Size: uint16(alg.Size())}},
+				vendorInfo: knownVendor,
+			},
+		}
+		zero := make([]byte, alg.Size())
+		extend := func(prev, d []byte) []byte {
+			h := alg.New()
+			h.Write(prev)
+			h.Write(d)
+			return h.Sum(nil)
+		}
+		measuredOnly := PCR{Index: 5, Digest: extend(zero, pcr5Digest[:]), DigestAlg: alg}
+		bogus := bytes.Repeat([]byte{0xab}, alg.Size())
+		pcrs := []PCR{
+			measuredOnly,
+			{Index: 7, Digest: bogus, DigestAlg: crypto.SHA256},
+		}
+		events, err := el.Verify(pcrs)
+		if err == nil {
+			t.Fatalf("Verify() unexpectedly succeeded with a failing PCR 7")
+		}
+		for _, ev := range events {
+			if ev.Synthetic {
+				t.Fatalf("Verify() injected a synthetic event for a failure outside PCR 5")
+			}
+		}
+	})
+
+	t.Run("log without spec ID event not rescued", func(t *testing.T) {
+		// The original TPM 1.2 SHA1 fixture has no Spec ID event, so it cannot
+		// identify a known-affected vendor and the workaround must not fire.
+		elr, err := os.ReadFile("testdata/ebs_event_missing_eventlog")
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy, err := ParseEventLog(elr)
+		if err != nil {
+			t.Fatalf("ParseEventLog() failed: %v", err)
+		}
+		if legacy.specIDEvent != nil {
+			t.Fatalf("legacy fixture unexpectedly carries a Spec ID event")
+		}
+		pcr5 := []PCR{
+			{
+				Index: 5,
+				Digest: []byte{
+					0x31, 0x24, 0x58, 0x08, 0xd6, 0xd3, 0x58, 0x49, 0xbc, 0x39,
+					0x4f, 0x63, 0x43, 0xf2, 0xb3, 0xff, 0x90, 0x8e, 0xd5, 0xe3,
+				},
+				DigestAlg: crypto.SHA1,
+			},
+			{
+				Index: 5,
+				Digest: []byte{
+					0x6c, 0xae, 0xa1, 0x23, 0xfa, 0x61, 0x11, 0x30, 0x5e, 0xe6, 0x24,
+					0xe4, 0x52, 0xe2, 0x69, 0xad, 0x14, 0xac, 0x52, 0x2a, 0xb8, 0xbf,
+					0x0c, 0x88, 0xe1, 0x16, 0x16, 0xde, 0x4c, 0x22, 0x2f, 0x7d,
+				},
+				DigestAlg: crypto.SHA256,
+			},
+		}
+		if _, err := legacy.Verify(pcr5); err == nil {
+			t.Fatalf("Verify() applied the workaround to a log without a Spec ID event")
+		}
+		if _, err := legacy.VerifyAll(pcr5); err == nil {
+			t.Fatalf("VerifyAll() applied the workaround to a log without a Spec ID event")
+		}
+	})
 }
 
 func TestAppendEvents(t *testing.T) {
@@ -508,6 +692,62 @@ func TestVerifyAll(t *testing.T) {
 		if _, err := el.VerifyAll(tc.pcrs); (err != nil) != tc.wantErr {
 			t.Errorf("%s: VerifyAll() err = %v, wantErr %v", tc.name, err, tc.wantErr)
 		}
+	}
+}
+
+func TestVerifyAllIgnoresSyntheticEvents(t *testing.T) {
+	alg := crypto.SHA256
+	extend := func(parts ...[]byte) []byte {
+		h := alg.New()
+		for _, p := range parts {
+			h.Write(p)
+		}
+		return h.Sum(nil)
+	}
+
+	realDigest := sha256.Sum256([]byte("real event"))
+	syntheticDigest := sha256.Sum256([]byte(ebsInvocation))
+	zero := make([]byte, alg.Size())
+
+	// PCR 5 holds one measured event; PCR 6 holds only a workaround-injected
+	// synthetic event.
+	log := &EventLog{
+		Algs: []HashAlg{HashSHA256},
+		rawEvents: []rawEvent{
+			{sequence: 0, index: 5, typ: 1, digests: []digest{{hash: alg, data: realDigest[:]}}},
+			{sequence: 1, index: 6, typ: eventTypeEFIAction, synthetic: true, digests: []digest{{hash: alg, data: syntheticDigest[:]}}},
+		},
+	}
+
+	pcr5 := PCR{Index: 5, Digest: extend(zero, realDigest[:]), DigestAlg: alg}
+	pcr6Replayed := PCR{Index: 6, Digest: extend(zero, syntheticDigest[:]), DigestAlg: alg}
+
+	// Verify accepts the synthetic replay, but flags the event.
+	events, err := log.Verify([]PCR{pcr5, pcr6Replayed})
+	if err != nil {
+		t.Fatalf("Verify() failed: %v", err)
+	}
+	var sawSynthetic bool
+	for _, ev := range events {
+		if ev.Index == 6 && ev.Synthetic {
+			sawSynthetic = true
+		}
+	}
+	if !sawSynthetic {
+		t.Fatalf("Verify() did not surface the synthetic event")
+	}
+
+	// VerifyAll must report PCR 6 unexplained even though Verify replayed it.
+	_, err = log.VerifyAll([]PCR{pcr5, pcr6Replayed})
+	if err == nil {
+		t.Fatalf("VerifyAll() treated a synthetic-only PCR as explained")
+	}
+	rErr, ok := err.(ReplayError)
+	if !ok {
+		t.Fatalf("VerifyAll() error = %T, want ReplayError", err)
+	}
+	if !rErr.affected(6) || rErr.affected(5) {
+		t.Fatalf("VerifyAll() invalid PCRs = %v, want only [6]", rErr.InvalidPCRs)
 	}
 }
 
