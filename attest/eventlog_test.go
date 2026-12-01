@@ -392,6 +392,8 @@ func TestParseSpecIDEvent(t *testing.T) {
 }
 
 func TestEBSVerifyWorkaround(t *testing.T) {
+	// The log is a legacy SHA1-only log, so only the SHA1 bank can be
+	// explained by it; a PCR from another bank must fail replay.
 	pcr5 := []PCR{
 		{
 			Index: 5,
@@ -400,15 +402,6 @@ func TestEBSVerifyWorkaround(t *testing.T) {
 				0x4f, 0x63, 0x43, 0xf2, 0xb3, 0xff, 0x90, 0x8e, 0xd5, 0xe3,
 			},
 			DigestAlg: crypto.SHA1,
-		},
-		{
-			Index: 5,
-			Digest: []byte{
-				0x6c, 0xae, 0xa1, 0x23, 0xfa, 0x61, 0x11, 0x30, 0x5e, 0xe6, 0x24,
-				0xe4, 0x52, 0xe2, 0x69, 0xad, 0x14, 0xac, 0x52, 0x2a, 0xb8, 0xbf,
-				0x0c, 0x88, 0xe1, 0x16, 0x16, 0xde, 0x4c, 0x22, 0x2f, 0x7d,
-			},
-			DigestAlg: crypto.SHA256,
 		},
 	}
 
@@ -481,8 +474,8 @@ func TestVerifyAll(t *testing.T) {
 	locality3 := append(make([]byte, 31), 3)
 	bogus := bytes.Repeat([]byte{0xab}, 32)
 	replayed := PCR{Index: 7, Digest: pcr7Replay[:], DigestAlg: crypto.SHA256}
-	// The log has no SHA1 digests, so this entry can only pass on the back
-	// of the SHA256 entry for the same index.
+	// The log has no SHA1 digests, so this entry cannot be explained by the
+	// log and must not pass on the back of the SHA256 entry for the same index.
 	sha1Bank := PCR{Index: 7, Digest: make([]byte, 20), DigestAlg: crypto.SHA1}
 
 	for _, tc := range []struct {
@@ -501,7 +494,7 @@ func TestVerifyAll(t *testing.T) {
 		{"no events sha384 zero", []PCR{{Index: 10, Digest: make([]byte, 48), DigestAlg: crypto.SHA384}}, false},
 		{"no events sha384 short", []PCR{{Index: 10, Digest: zeros, DigestAlg: crypto.SHA384}}, true},
 		{"no events unknown alg", []PCR{{Index: 10, Digest: zeros, DigestAlg: crypto.Hash(0)}}, true},
-		{"second bank unexplained", []PCR{replayed, sha1Bank}, false},
+		{"second bank unexplained", []PCR{replayed, sha1Bank}, true},
 		{"second bank alone", []PCR{sha1Bank}, true},
 		{"no events one bank bogus", []PCR{{Index: 16, Digest: make([]byte, 20), DigestAlg: crypto.SHA1}, {Index: 16, Digest: bogus, DigestAlg: crypto.SHA256}}, true},
 	} {

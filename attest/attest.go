@@ -380,11 +380,12 @@ func ParseAKPublic(public []byte) (*AKPublic, error) {
 
 // Verify is used to prove authenticity of the PCR measurements. It ensures that
 // the quote was signed by the AK, and that its contents matches the PCR and
-// nonce combination. An error is returned if a provided PCR index was not part
-// of the quote, if pcrs contains more than one entry for the same index and
-// digest algorithm, or if a PCR using the quote's digest algorithm has a digest
-// of the wrong size. QuoteVerified() will return true on PCRs which were
-// verified by a quote.
+// nonce combination. An error is returned if any provided PCR was not covered
+// by the quote (including PCRs of a different digest algorithm than the
+// quote's), if pcrs contains more than one entry for the same index and
+// digest algorithm, or if a PCR using the quote's digest algorithm has a
+// digest of the wrong size. QuoteVerified() will return true on PCRs which
+// were verified by the quote.
 //
 // Do NOT use this method if you have multiple quotes to verify: Use VerifyAll
 // instead.
@@ -394,7 +395,11 @@ func ParseAKPublic(public []byte) (*AKPublic, error) {
 // nonce is used to tie additional data to the quote, the additional data should be
 // hashed to construct the nonce.
 func (a *AKPublic) Verify(quote Quote, pcrs []PCR, nonce []byte) error {
-	return a.validateQuote(quote, pcrs, nonce)
+	clearQuoteVerified(pcrs)
+	if err := a.validateQuote(quote, pcrs, nonce); err != nil {
+		return err
+	}
+	return checkQuoteVerified(pcrs)
 }
 
 // VerifyAll uses multiple quotes to verify the authenticity of all PCR
@@ -410,12 +415,27 @@ func (a *AKPublic) VerifyAll(quotes []Quote, pcrs []PCR, nonce []byte) error {
 		return errors.New("no nonce was provided")
 	}
 
+	clearQuoteVerified(pcrs)
 	for i, quote := range quotes {
-		if err := a.Verify(quote, pcrs, nonce); err != nil {
+		if err := a.validateQuote(quote, pcrs, nonce); err != nil {
 			return fmt.Errorf("quote %d: %v", i, err)
 		}
 	}
 
+	return checkQuoteVerified(pcrs)
+}
+
+// clearQuoteVerified resets the quoteVerified bit on all PCRs, so results
+// from a previous verification round cannot leak into the current one.
+func clearQuoteVerified(pcrs []PCR) {
+	for i := range pcrs {
+		pcrs[i].quoteVerified = false
+	}
+}
+
+// checkQuoteVerified returns an error listing any PCRs which were not
+// covered by a quote in the current verification round.
+func checkQuoteVerified(pcrs []PCR) error {
 	var errPCRs []string
 	for _, p := range pcrs {
 		if !p.QuoteVerified() {

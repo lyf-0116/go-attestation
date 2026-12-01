@@ -485,42 +485,36 @@ func replayPCR(rawEvents []rawEvent, pcr PCR) ([]Event, bool) {
 	return outEvents, true
 }
 
-type pcrReplayResult struct {
-	events     []Event
-	successful bool
-}
-
 func replayEvents(rawEvents []rawEvent, pcrs []PCR) ([]Event, error) {
 	if err := checkUniquePCRs(pcrs); err != nil {
 		return nil, err
 	}
 
 	var (
-		invalidReplays []int
-		verifiedEvents []Event
-		allPCRReplays  = map[int][]pcrReplayResult{}
+		invalidReplays  []int
+		verifiedEvents  []Event
+		invalidIndices  = map[int]bool{}
+		replayedIndices = map[int]bool{}
 	)
 
 	// Replay the event log for every PCR and digest algorithm combination.
+	// Each entry must be explained by the log on its own: a successful replay
+	// with one digest algorithm must not vouch for another algorithm's bank.
 	for _, pcr := range pcrs {
 		events, ok := replayPCR(rawEvents, pcr)
-		allPCRReplays[pcr.Index] = append(allPCRReplays[pcr.Index], pcrReplayResult{events, ok})
-	}
-
-	// Record PCR indices which do not have any successful replay. Record the
-	// events for a successful replay.
-pcrLoop:
-	for i, replaysForPCR := range allPCRReplays {
-		for _, replay := range replaysForPCR {
-			if replay.successful {
-				// We consider the PCR verified at this stage: The replay of values with
-				// one digest algorithm matched a provided value.
-				// As such, we save the PCR's events, and proceed to the next PCR.
-				verifiedEvents = append(verifiedEvents, replay.events...)
-				continue pcrLoop
+		if !ok {
+			if !invalidIndices[pcr.Index] {
+				invalidIndices[pcr.Index] = true
+				invalidReplays = append(invalidReplays, pcr.Index)
 			}
+			continue
 		}
-		invalidReplays = append(invalidReplays, i)
+		// Record the events of the first successful replay for each index;
+		// replays with other digest algorithms cover the same events.
+		if !replayedIndices[pcr.Index] {
+			replayedIndices[pcr.Index] = true
+			verifiedEvents = append(verifiedEvents, events...)
+		}
 	}
 
 	if len(invalidReplays) > 0 {
